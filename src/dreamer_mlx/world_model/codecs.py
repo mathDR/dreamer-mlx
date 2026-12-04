@@ -141,6 +141,79 @@ def make_batch(batch_size, img_size, channels):
     yy = coords.reshape(1, img_size, 1, 1)
     return mx.sin(6.28 * freq * (xx + yy) + phase)
 
+
+class DreamerV3Encoder(nn.Module):
+    """Your conv ``Encoder`` trunk + a Gaussian posterior head q(z | features, context).
+
+    Interface used by main.py / FlowRSSM:
+      * ``features(image=...)``: (..., H, W, 3) uint8 -> (..., embed_dim), deterministic
+      * ``embed_dim``
+      * ``posterior(features, context=...)``: -> (mean, std), each (..., latent_dim)
+    """
+
+    def __init__(
+        self,
+        image_shape: tuple[int, int, int] = (64, 64, 3),
+        cnn_depth: int = 32,
+        latent_dim: int = 32,
+        context_dim: int = 256,
+        min_std: float = 0.1,
+        max_std: float = 1.0,
+        std_activation: str = "softplus",
+        hidden_dim: int = 256,
+        num_spatial_layers: int = 4,
+    ):
+        super().__init__()
+        H, W, C = image_shape
+        factor = 2 ** num_spatial_layers
+        if H % factor or W % factor:
+            raise ValueError(f"image size must be divisible by {factor}.")
+        if std_activation not in ("softplus", "sigmoid"):
+            raise ValueError(f"unknown std_activation: {std_activation}")
+
+        self.min_std, self.max_std, self.std_activation = min_std, max_std, std_activation
+        self.trunk = Encoder(C, cnn_depth, num_spatial_layers)
+        self.embed_dim = (H // factor) * (W // factor) * cnn_depth
+
+        self.fc1 = nn.Linear(self.embed_dim + context_dim, hidden_dim)
+        self.fc2 = nn.Linear(hidden_dim, 2 * latent_dim)
+
+    def features(self, image: mx.array) -> mx.array:
+        """(..., H, W, 3) uint8 (or floats in [0, 255]) -> (..., embed_dim)."""
+        lead = image.shape[:-3]
+        x = image.reshape(-1, *image.shape[-3:]).astype(mx.float32) / 255.0 - 0.5
+        return self.trunk(x).reshape(*lead, -1)
+
+    def posterior(self, features: mx.array, context: mx.array) -> tuple[mx.array, mx.array]:
+        x = nn.silu(self.fc1(mx.concatenate([features, context], axis=-1)))
+        mean, raw = mx.split(self.fc2(x), 2, axis=-1)
+        if self.std_activation == "softplus":
+            std = nn.softplus(raw) + self.min_std
+        else:
+            std = (self.max_std - self.min_std) * mx.sigmoid(raw) + self.min_std
+        return mean, std
+
+
+class ImageDecoder(nn.Module):
+    """(N, F) RSSM features -> (N, H, W, out_channels) in [0, 1], via your ``Decoder``."""
+
+    def __init__(
+        self,
+        latent_dim: int,
+        out_channels: int = 3,
+        depth: int = 32,
+        image_size: int = 64,
+        num_spatial_layers: int = 4,
+    ):
+        super().__init__()
+        latent_size = image_size // (2 ** num_spatial_layers)
+        self.proj = nn.Linear(latent_dim, depth * latent_size * latent_size)
+        self.decoder = Decoder(out_channels, depth, num_spatial_layers, latent_size)
+
+    def __call__(self, z: mx.array) -> mx.array:
+        return mx.sigmoid(self.decoder(self.proj(z)))
+
+
 def main():
     enc, dec = Encoder(), Decoder()
     img = mx.random.normal((2, 64, 64, 3))  # (B, H, W, C)
